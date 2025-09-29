@@ -1,11 +1,10 @@
-# Copyright (c) 2022-2025, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
-# All rights reserved.
-#
+# Copyright (c) 2022-2025, The Isaac Lab Project Developers
 # SPDX-License-Identifier: BSD-3-Clause
 
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 
 import isaacsim.core.utils.torch as torch_utils
 from isaacsim.core.utils.torch.rotations import compute_heading_and_up, compute_rot, quat_conjugate
@@ -53,7 +52,7 @@ class LocomotionEnv(DirectRLEnv):
         self.terrain = self.cfg.terrain.class_type(self.cfg.terrain)
         # clone and replicate
         self.scene.clone_environments(copy_from_source=False)
-        # we need to explicitly filter collisions for CPU simulation
+        # filter collisions for CPU simulation
         if self.device == "cpu":
             self.scene.filter_collisions(global_prim_paths=[self.cfg.terrain.prim_path])
         # add articulation to scene
@@ -66,7 +65,35 @@ class LocomotionEnv(DirectRLEnv):
         self.actions = actions.clone()
 
     def _apply_action(self):
-        forces = self.action_scale * self.joint_gears * self.actions
+        # Normalize actions to [num_envs, num_actions]
+        a = self.actions
+        if a.ndim == 1:
+            a = a.view(1, -1)
+        num_envs = int(self.num_envs)
+        if a.shape[0] != num_envs and a.shape[1] == num_envs:
+            a = a.transpose(0, 1).contiguous()
+
+        # Ground-truth control dimension from controlled joint ids
+        n_ctrl = int(self._joint_dof_idx.numel()) if hasattr(self._joint_dof_idx, "numel") else len(self._joint_dof_idx)
+
+        # Ensure last dim matches n_ctrl (slice or pad)
+        if a.shape[-1] > n_ctrl:
+            a = a[..., :n_ctrl]
+        elif a.shape[-1] < n_ctrl:
+            a = F.pad(a, (0, n_ctrl - a.shape[-1]))
+
+        # Prepare gears of length n_ctrl
+        gears = self.joint_gears
+        if gears.ndim > 1:
+            gears = gears.reshape(-1)
+        if int(gears.numel()) > n_ctrl:
+            gears = gears[:n_ctrl]
+        elif int(gears.numel()) < n_ctrl:
+            extra = torch.ones(n_ctrl - int(gears.numel()), device=a.device, dtype=a.dtype)
+            gears = torch.cat([gears.to(a.device, a.dtype), extra], dim=0)
+
+        # Forces shape: [num_envs, n_ctrl]
+        forces = self.action_scale * a * gears.view(1, -1)
         self.robot.set_joint_effort_target(forces, joint_ids=self._joint_dof_idx)
 
     def _compute_intermediate_values(self):
@@ -126,15 +153,49 @@ class LocomotionEnv(DirectRLEnv):
         return observations
 
     def _get_rewards(self) -> torch.Tensor:
+        # --- Build reward inputs with shapes locked to controlled DoFs ---
+        # Normalize actions to [num_envs, num_actions]
+        a = self.actions
+        if a.ndim == 1:
+            a = a.view(1, -1)
+        num_envs = int(self.num_envs)
+        if a.shape[0] != num_envs and a.shape[1] == num_envs:
+            a = a.transpose(0, 1).contiguous()
+
+        # Ground-truth control dimension
+        n_ctrl = int(self._joint_dof_idx.numel()) if hasattr(self._joint_dof_idx, "numel") else len(self._joint_dof_idx)
+
+        # Slice/pad actions to n_ctrl
+        if a.shape[-1] > n_ctrl:
+            a_ctrl = a[..., :n_ctrl]
+        elif a.shape[-1] < n_ctrl:
+            a_ctrl = F.pad(a, (0, n_ctrl - a.shape[-1]))
+        else:
+            a_ctrl = a
+
+        # Slice dof_vel and dof_pos_scaled to controlled joints
+        dof_vel_ctrl = self.dof_vel[:, self._joint_dof_idx]
+        dof_pos_scaled_ctrl = self.dof_pos_scaled[:, self._joint_dof_idx]
+
+        # Make motor_effort_ratio length n_ctrl
+        mer = self.motor_effort_ratio
+        if mer.ndim > 1:
+            mer = mer.reshape(-1)
+        if int(mer.numel()) > n_ctrl:
+            mer = mer[:n_ctrl]
+        elif int(mer.numel()) < n_ctrl:
+            extra = torch.ones(n_ctrl - int(mer.numel()), device=mer.device, dtype=mer.dtype)
+            mer = torch.cat([mer, extra], dim=0)
+
         total_reward = compute_rewards(
-            self.actions,
+            a_ctrl,
             self.reset_terminated,
             self.cfg.up_weight,
             self.cfg.heading_weight,
             self.heading_proj,
             self.up_proj,
-            self.dof_vel,
-            self.dof_pos_scaled,
+            dof_vel_ctrl,
+            dof_pos_scaled_ctrl,
             self.potentials,
             self.prev_potentials,
             self.cfg.actions_cost_scale,
@@ -142,7 +203,9 @@ class LocomotionEnv(DirectRLEnv):
             self.cfg.dof_vel_scale,
             self.cfg.death_cost,
             self.cfg.alive_reward_scale,
-            self.motor_effort_ratio,
+            mer,
+            # body-frame forward speed (+X) from compute_intermediate_values
+            self.vel_loc[:, 0],
         )
         return total_reward
 
@@ -192,9 +255,13 @@ def compute_rewards(
     death_cost: float,
     alive_reward_scale: float,
     motor_effort_ratio: torch.Tensor,
+    forward_speed_b: torch.Tensor,
 ):
     heading_weight_tensor = torch.ones_like(heading_proj) * heading_weight
     heading_reward = torch.where(heading_proj > 0.8, heading_weight_tensor, heading_weight * heading_proj / 0.8)
+
+    # reward actual forward translation (body +X only; clamp to ignore backwards)
+    speed_reward = torch.clamp(forward_speed_b, min=0.0) * heading_weight
 
     # aligning up axis of robot and environment
     up_reward = torch.zeros_like(heading_reward)
@@ -219,6 +286,7 @@ def compute_rewards(
         + alive_reward
         + up_reward
         + heading_reward
+        + speed_reward
         - actions_cost_scale * actions_cost
         - energy_cost_scale * electricity_cost
         - dof_at_limit_cost
